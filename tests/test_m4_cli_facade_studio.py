@@ -277,3 +277,53 @@ async def test_job_manager_semaphore_cancel_and_lru_eviction() -> None:
     assert mgr.get_status(j2) is not None
     assert mgr.get_status(j3) is not None
     await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_job_manager_cancel_holds_gpu_semaphore_until_worker_exits() -> None:
+    """Regression P2: cancelling a running GPU job must not release gpu_semaphore prematurely."""
+    import threading
+
+    mgr = SearchJobManager()
+    w1_started = threading.Event()
+    w1_release = threading.Event()
+    timeline: list[str] = []
+
+    def _worker1(_emit, cancel_event):
+        timeline.append("w1_start")
+        w1_started.set()
+        assert cancel_event.wait(timeout=2.0)
+        # Simulate brief GPU cleanup after observing cancel_event
+        w1_release.wait(timeout=2.0)
+        timeline.append("w1_exit")
+        return "done"
+
+    def _worker2(_emit, _cancel_event):
+        timeline.append("w2_start")
+        return "done"
+
+    j1 = mgr.create_job("search", None, 1)
+    j2 = mgr.create_job("search", None, 1)
+    mgr.launch(j1, _worker1)
+    await asyncio.to_thread(w1_started.wait, 2.0)
+
+    mgr.launch(j2, _worker2)
+    await asyncio.sleep(0.05)
+    mgr.cancel_job(j1)
+    assert mgr.get_status(j1).status == "cancelled"  # type: ignore[union-attr]
+
+    # Even after cancel_job(j1), w2 MUST NOT start while w1 is still inside executor thread
+    await asyncio.sleep(0.1)
+    assert "w2_start" not in timeline, f"gpu_semaphore released early: {timeline}"
+
+    # Let w1 exit -> w2 should now acquire gpu_semaphore and complete
+    w1_release.set()
+    for _ in range(50):
+        st2 = mgr.get_status(j2)
+        if st2 is not None and st2.status == "completed":
+            break
+        await asyncio.sleep(0.02)
+
+    assert timeline == ["w1_start", "w1_exit", "w2_start"]
+    assert mgr.get_status(j2).status == "completed"  # type: ignore[union-attr]
+    await mgr.shutdown()

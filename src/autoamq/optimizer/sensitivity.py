@@ -71,10 +71,15 @@ class SensitivityAnalyzer:
         streaming_ctx: CapturedStreamingContext | None = None,
         progress_cb: Callable[[int, int, str], None] | None = None,
         skipped_targets: set[str] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, float]:
         """Compute fixed-probe JSD sensitivity delta for each non-skipped decision variable."""
         if not catalog:
             raise ValueError("QuantSpec catalog must not be empty.")
+        if cancel_check is not None and cancel_check():
+            from autoamq.optimizer.engine import SearchCancelledError
+
+            raise SearchCancelledError("Sensitivity analysis cancelled by request.")
 
         effective_catalog = dict(catalog)
         space_eff = getattr(search_space, "effective_catalog", None) if search_space is not None else None
@@ -146,6 +151,10 @@ class SensitivityAnalyzer:
                 for idx, (var_id, perturbed) in enumerate(
                     zip(eval_vars, eval_candidates), start=1
                 ):
+                    if cancel_check is not None and cancel_check():
+                        from autoamq.optimizer.engine import SearchCancelledError
+
+                        raise SearchCancelledError("Sensitivity analysis cancelled by request.")
                     jsd = self.evaluator.evaluate_single(
                         model=model,
                         calib_inputs=calib_inputs,

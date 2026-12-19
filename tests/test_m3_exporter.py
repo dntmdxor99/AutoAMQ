@@ -160,13 +160,14 @@ def test_track_b_awq_chaining_and_moe_hints(tmp_path: Path) -> None:
         arch_family="moe",
     )
     yaml_text = export_llm_compressor_yaml(plan, algorithm="awq")
+    assert "pipeline='sequential'" in yaml_text
+    assert "moe_calibrate_all_experts=True" in yaml_text
     parsed = yaml.safe_load(yaml_text)
+    assert "execution_hints" not in parsed["quant_stage"]
     modifiers = parsed["quant_stage"]["quant_modifiers"]
     # AWQModifier MUST be chained with QuantizationModifier
     assert "AWQModifier" in modifiers
     assert "QuantizationModifier" in modifiers
-    assert parsed["quant_stage"]["execution_hints"]["pipeline"] == "sequential"
-    assert parsed["quant_stage"]["execution_hints"]["moe_calibrate_all_experts"] is True
 
     # Export Track B writes recipe.yaml + quantization_config.json only (no fragile auto-script)
     out_dir = tmp_path / "track_b_out"
@@ -188,10 +189,6 @@ def test_track_b_awq_chaining_and_moe_hints(tmp_path: Path) -> None:
 
 
 def test_track_a_delegates_to_llm_compressor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    plan = _sample_plan(
-        assignments={"L000_qkv": "w8a8_fp8", "L000_gate_up": "w4a16_int_g128", "model.layers.0.self_attn.o_proj": "w8a8_fp8", "model.layers.0.mlp.down_proj": "w4a16_int_g128"},
-        spec_ids=["w4a16_int_g128", "w8a8_fp8", "bf16"],
-    )
     calls: list[dict] = []
 
     fake_mod = types.ModuleType("llmcompressor")
@@ -202,19 +199,45 @@ def test_track_a_delegates_to_llm_compressor(tmp_path: Path, monkeypatch: pytest
 
     def _fake_oneshot(**kwargs):
         calls.append({"fn": "oneshot", **kwargs})
+        Path(kwargs["output_dir"]).joinpath("config.json").write_text(json.dumps({"ok": True}))
 
     fake_mod.model_free_ptq = _fake_model_free_ptq  # type: ignore[attr-defined]
     fake_mod.oneshot = _fake_oneshot  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "llmcompressor", fake_mod)
 
-    out_dir = tmp_path / "packed_out"
-    res = CompressedTensorsExporter().export(
-        plan=plan,
+    # 1. Mixed-precision (2+ groups) MUST route to oneshot(recipe=..., pipeline="datafree")
+    mixed_plan = _sample_plan(
+        assignments={"L000_qkv": "w8a8_fp8", "L000_gate_up": "w4a16_int_g128", "model.layers.0.self_attn.o_proj": "w8a8_fp8", "model.layers.0.mlp.down_proj": "w4a16_int_g128"},
+        spec_ids=["w4a16_int_g128", "w8a8_fp8", "bf16"],
+    )
+    mixed_dir = tmp_path / "packed_mixed"
+    res_mixed = CompressedTensorsExporter().export(
+        plan=mixed_plan,
         model_path=tmp_path / "src_model",
-        output_dir=out_dir,
+        output_dir=mixed_dir,
         track="track_a",
         algorithm="rtn",
     )
-    assert res.track == "track_a"
-    assert len(calls) == 1 and calls[0]["fn"] == "model_free_ptq"
-    assert (out_dir / "config.json").is_file()
+    assert res_mixed.track == "track_a"
+    assert calls[-1]["fn"] == "oneshot"
+    assert calls[-1]["pipeline"] == "datafree"
+    assert (mixed_dir / "config.json").is_file()
+
+    # 2. Single-scheme data-free RTN routes to model_free_ptq with single scheme dict
+    single_plan = _sample_plan(
+        assignments={"L000_qkv": "w4a16_int_g128", "L000_gate_up": "w4a16_int_g128", "model.layers.0.self_attn.o_proj": "w4a16_int_g128", "model.layers.0.mlp.down_proj": "w4a16_int_g128"},
+        spec_ids=["w4a16_int_g128", "bf16"],
+    )
+    single_dir = tmp_path / "packed_single"
+    res_single = CompressedTensorsExporter().export(
+        plan=single_plan,
+        model_path=tmp_path / "src_model",
+        output_dir=single_dir,
+        track="track_a",
+        algorithm="rtn",
+    )
+    assert res_single.track == "track_a"
+    assert calls[-1]["fn"] == "model_free_ptq"
+    assert isinstance(calls[-1]["scheme"], dict)
+    assert "format" in calls[-1]["scheme"]
+    assert (single_dir / "config.json").is_file()

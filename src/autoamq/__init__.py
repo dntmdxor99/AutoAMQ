@@ -21,7 +21,7 @@ from autoamq.hub import (
     select_solution_by_vram,
     verify_fingerprint,
 )
-from autoamq.graph import ModelGraphIntrospector
+from autoamq.graph import ModelGraphIntrospector, remap_constraints_to_runtime_meta
 from autoamq.ir import (
     BLACKWELL_OPTIN_SPECS,
     DEFAULT_SEARCH_SPECS,
@@ -157,7 +157,7 @@ def search(
     if is_path_or_id:
         assert model_str is not None
         inspector = ModelGraphIntrospector(vllm_fused_grouping=vllm_fused)
-        model_meta = (
+        prelim_meta = (
             plan.model
             if plan is not None
             else inspector.introspect_pretrained(
@@ -167,21 +167,38 @@ def search(
         # Validate constraints early before loading heavy weights
         if merged_constraints:
             ConstraintEngine(catalog=catalog).resolve(
-                model=model_meta, user_constraints=merged_constraints
+                model=prelim_meta, user_constraints=merged_constraints
             )
         torch_model = load_model_for_evaluation(
             model_str, revision=revision, trust_remote_code=trust_remote_code
         )
+        # Align targets & constraints to the loaded runtime nn.Module graph
+        # (fixes transformers 5.x unfused safetensors -> fused 3D MoE expert mismatches).
+        model_meta = inspector.introspect_from_module(
+            torch_model, repo_id=model_str, revision=revision
+        )
+        if merged_constraints:
+            merged_constraints = remap_constraints_to_runtime_meta(
+                merged_constraints, prelim_meta, model_meta
+            )
     else:
         torch_model = model
+        inspector = ModelGraphIntrospector(vllm_fused_grouping=vllm_fused)
+        repo_id = (
+            getattr(getattr(torch_model, "config", None), "_name_or_path", None)
+            or type(torch_model).__name__
+        )
         if plan is not None:
-            model_meta = plan.model
-        else:
-            repo_id = (
-                getattr(getattr(torch_model, "config", None), "_name_or_path", None)
-                or type(torch_model).__name__
+            runtime_meta = inspector.introspect_from_module(
+                torch_model, repo_id=str(plan.model.repo_id or repo_id), revision=revision
             )
-            model_meta = ModelGraphIntrospector(vllm_fused_grouping=vllm_fused).introspect_from_module(
+            if merged_constraints:
+                merged_constraints = remap_constraints_to_runtime_meta(
+                    merged_constraints, plan.model, runtime_meta
+                )
+            model_meta = runtime_meta
+        else:
+            model_meta = inspector.introspect_from_module(
                 torch_model, repo_id=str(repo_id), revision=revision
             )
 

@@ -63,13 +63,6 @@ def build_llm_compressor_recipe_dict(
         }
     }
 
-    # Include sequential MoE/Hybrid execution metadata for downstream runners
-    if plan.model.arch_family in ("moe", "hybrid"):
-        recipe["quant_stage"]["execution_hints"] = {
-            "pipeline": "sequential",
-            "moe_calibrate_all_experts": True,
-        }
-
     return recipe
 
 
@@ -82,7 +75,13 @@ def export_llm_compressor_yaml(
     recipe_dict = build_llm_compressor_recipe_dict(
         plan, solution_id=solution_id, algorithm=algorithm
     )
-    return yaml.safe_dump(recipe_dict, sort_keys=False)
+    header = ""
+    if plan.model.arch_family in ("moe", "hybrid"):
+        header = (
+            "# Recommended llm-compressor oneshot kwargs for MoE/Hybrid models:\n"
+            "#   pipeline='sequential', moe_calibrate_all_experts=True\n"
+        )
+    return header + yaml.safe_dump(recipe_dict, sort_keys=False)
 
 
 def _needs_calibration(plan: QuantPlan, ct_config: dict[str, Any], algorithm: str) -> bool:
@@ -132,13 +131,19 @@ def delegate_pack_to_llm_compressor(
 
     requires_calib = _needs_calibration(plan, ct_config, algorithm)
     model_free_fn = getattr(llmcompressor, "model_free_ptq", None)
+    config_groups = ct_config.get("config_groups") or {}
+    is_single_scheme = (
+        len(config_groups) == 1
+        and ct_config.get("format") not in ("mixed-precision", "dense")
+    )
 
-    if not requires_calib and callable(model_free_fn) and ct_config.get("format") != "dense":
-        # Data-free streaming PTQ path (zero calibration required, minimal VRAM)
+    if not requires_calib and callable(model_free_fn) and is_single_scheme:
+        # Data-free single-scheme streaming PTQ path (zero calibration required, minimal VRAM)
+        single_scheme = next(iter(config_groups.values()))
         model_free_fn(
             model_stub=str(model_path),
             save_directory=str(dst_dir),
-            scheme=ct_config["config_groups"],
+            scheme=single_scheme,
             ignore=ct_config["ignore"],
         )
     else:
@@ -153,12 +158,12 @@ def delegate_pack_to_llm_compressor(
             "recipe": str(recipe_path),
             "output_dir": str(dst_dir),
             "trust_remote_code_model": trust_remote_code,
+            "pipeline": "sequential" if requires_calib else "datafree",
         }
         if requires_calib:
             oneshot_kwargs["dataset"] = dataset
             oneshot_kwargs["num_calibration_samples"] = num_calibration_samples
             oneshot_kwargs["max_seq_length"] = max_seq_length
-            oneshot_kwargs["pipeline"] = "sequential"
         if plan.model.arch_family in ("moe", "hybrid"):
             oneshot_kwargs["moe_calibrate_all_experts"] = True
 

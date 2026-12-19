@@ -1,6 +1,11 @@
 """AMQ Search Engine components (Fixed-Probe Sensitivity, Ridge Surrogate, NSGA-II + Exact Archive)."""
 
-from autoamq.optimizer.engine import AMQSearchEngine, SearchConfig, SearchProgressEvent
+from autoamq.optimizer.engine import (
+    AMQSearchEngine,
+    SearchCancelledError,
+    SearchConfig,
+    SearchProgressEvent,
+)
 from autoamq.optimizer.nsga2 import (
     ConstraintAwareNSGA2,
     NSGA2State,
@@ -15,6 +20,7 @@ __all__ = [
     "ConstraintAwareNSGA2",
     "NSGA2State",
     "RidgeSurrogatePredictor",
+    "SearchCancelledError",
     "SearchConfig",
     "SearchProgressEvent",
     "SensitivityAnalyzer",

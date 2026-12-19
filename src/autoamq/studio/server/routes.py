@@ -18,7 +18,7 @@ from autoamq.exporters.compressed_tensors import (
     export_llm_compressor_yaml,
     validate_vllm_compatibility,
 )
-from autoamq.graph import ModelGraphIntrospector
+from autoamq.graph import ModelGraphIntrospector, remap_constraints_to_runtime_meta
 from autoamq.ir import (
     DEFAULT_SEARCH_SPECS,
     ModelMetadata,
@@ -293,9 +293,17 @@ def create_router(job_manager: SearchJobManager) -> APIRouter:
         _validate_search_preconditions(req.model_path)
         job_id = job_manager.create_job(mode, req.plan, req.generations)
 
-        def _worker(emit: Any) -> QuantPlan:
-            from autoamq.optimizer import AMQSearchEngine, SearchConfig, SearchProgressEvent
+        def _worker(emit: Any, cancel_event: Any) -> QuantPlan:
+            from autoamq.optimizer import (
+                AMQSearchEngine,
+                SearchCancelledError,
+                SearchConfig,
+                SearchProgressEvent,
+            )
             from autoamq.runtime import build_calibration_inputs, load_model_for_evaluation
+
+            if cancel_event.is_set():
+                raise SearchCancelledError("Search cancelled before loading model.")
 
             assert req.model_path is not None
             vocab_hint = int(req.plan.model.config_snapshot.get("vocab_size") or 32000)
@@ -307,9 +315,27 @@ def create_router(job_manager: SearchJobManager) -> APIRouter:
                 synthetic=req.synthetic_calib,
                 vocab_size=vocab_hint,
             )
+            if cancel_event.is_set():
+                raise SearchCancelledError("Search cancelled before loading model.")
+
             model = load_model_for_evaluation(req.model_path)
+            if cancel_event.is_set():
+                raise SearchCancelledError("Search cancelled after loading model.")
+
             device = next(model.parameters()).device
             calib_inputs = [b.to(device) for b in calib_inputs]
+
+            # Align metadata & constraints to the loaded runtime nn.Module graph (TF 5.x MoE).
+            runtime_meta = ModelGraphIntrospector(vllm_fused_grouping=True).introspect_from_module(
+                model, repo_id=req.plan.model.repo_id, revision=req.plan.model.revision
+            )
+            remapped_constraints = (
+                remap_constraints_to_runtime_meta(
+                    req.plan.constraints, req.plan.model, runtime_meta
+                )
+                if req.plan.constraints
+                else {}
+            )
 
             search_cfg = SearchConfig(
                 population_size=req.population_size,
@@ -330,21 +356,26 @@ def create_router(job_manager: SearchJobManager) -> APIRouter:
                 catalog = _filter_catalog(req.plan.quant_catalog, req.candidate_specs)
                 return engine.search(
                     model=model,
-                    model_meta=req.plan.model,
+                    model_meta=runtime_meta,
                     calib_inputs=calib_inputs,
                     catalog=catalog,
                     serving=serving,
-                    user_constraints=req.plan.constraints,
+                    user_constraints=remapped_constraints or None,
                     search_config=search_cfg,
                     progress_cb=_on_progress,
+                    cancel_check=cancel_event.is_set,
                 )
+            aligned_plan = req.plan.model_copy(
+                update={"model": runtime_meta, "constraints": remapped_constraints}
+            )
             return engine.reoptimize_unlocked(
-                plan=req.plan,
+                plan=aligned_plan,
                 model=model,
                 calib_inputs=calib_inputs,
                 serving=serving,
                 search_config=search_cfg,
                 progress_cb=_on_progress,
+                cancel_check=cancel_event.is_set,
             )
 
         job_manager.launch(job_id, _worker)
@@ -452,13 +483,27 @@ def create_router(job_manager: SearchJobManager) -> APIRouter:
             model = load_model_for_evaluation(req.model_path)
             device = next(model.parameters()).device
             calib_inputs = [b.to(device) for b in calib_inputs]
-            resolved = req.plan.resolve_target_assignments(
+
+            runtime_meta = ModelGraphIntrospector(vllm_fused_grouping=True).introspect_from_module(
+                model, repo_id=req.plan.model.repo_id, revision=req.plan.model.revision
+            )
+            remapped_constraints = (
+                remap_constraints_to_runtime_meta(
+                    req.plan.constraints, req.plan.model, runtime_meta
+                )
+                if req.plan.constraints
+                else {}
+            )
+            aligned_plan = req.plan.model_copy(
+                update={"model": runtime_meta, "constraints": remapped_constraints}
+            )
+            resolved = aligned_plan.resolve_target_assignments(
                 solution_id=req.solution_id,
                 assignments_override=req.assignments_override,
             )
             skipped_targets = set(
                 ConstraintEngine(catalog=req.plan.quant_catalog or get_preset_specs())
-                .resolve(model=req.plan.model, user_constraints=req.plan.constraints)
+                .resolve(model=runtime_meta, user_constraints=remapped_constraints)
                 .skipped_targets
             )
             evaluator = OnTheFlyProxyEvaluator()
@@ -532,7 +577,11 @@ def create_router(job_manager: SearchJobManager) -> APIRouter:
                 # Asynchronous job under gpu_semaphore instead of blocking HTTP handler
                 pack_job_id = job_manager.create_job("export", effective_plan, total_generations=1)
 
-                def _pack_worker(_emit: Any) -> str:
+                def _pack_worker(_emit: Any, cancel_event: Any) -> str:
+                    if cancel_event.is_set():
+                        from autoamq.optimizer import SearchCancelledError
+
+                        raise SearchCancelledError("Export pack cancelled before starting.")
                     res = CompressedTensorsExporter().export(
                         plan=effective_plan,
                         model_path=req.model_path or "",

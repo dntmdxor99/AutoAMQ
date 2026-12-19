@@ -128,10 +128,16 @@ def _resolve_model_blocks_and_head(
         return None
 
     def _lm_head_fn(h: torch.Tensor) -> torch.Tensor:
-        head_device = next(lm_head_mod.parameters()).device
+        head_param = next(lm_head_mod.parameters(), None)
+        head_device = head_param.device if head_param is not None else h.device
         out = h.to(device=head_device)
         if norm_mod is not None:
+            norm_param = next(norm_mod.parameters(), None)
+            if norm_param is not None:
+                out = out.to(device=norm_param.device)
             out = norm_mod(out)
+        if head_param is not None:
+            out = out.to(device=head_param.device, dtype=head_param.dtype)
         return lm_head_mod(out)
 
     return found_blocks, _lm_head_fn
@@ -235,15 +241,28 @@ class _HookManager:
         target_assignments: dict[str, str],
         catalog: dict[str, QuantSpec],
         skipped_targets: set[str] | None = None,
+        strict_match: bool = False,
     ) -> None:
         self.handles: list[Any] = []
         self._active_originals: dict[tuple[int, str], tuple[nn.Module, str, Any]] = {}
+        self.requested_quant_targets: int = 0
+        self.matched_quant_targets: int = 0
+        self.unmatched_quant_targets: list[str] = []
         self._attach(
             root_module,
             target_assignments,
             catalog,
             skipped_targets=skipped_targets or set(),
         )
+        if strict_match and self.requested_quant_targets > 0 and self.matched_quant_targets == 0:
+            self.cleanup()
+            sample = ", ".join(self.unmatched_quant_targets[:5])
+            raise RuntimeError(
+                f"On-the-Fly RTN hook matched 0/{self.requested_quant_targets} quantized targets "
+                f"on {type(root_module).__name__} (unmatched examples: {sample}). "
+                "This typically indicates a target-name mismatch between safetensors metadata "
+                "and the loaded PyTorch runtime module (e.g. transformers 5.x fused 3D MoE experts)."
+            )
 
     def _make_hooks(
         self,
@@ -307,9 +326,11 @@ class _HookManager:
             if spec.is_unquantized:
                 continue
 
+            self.requested_quant_targets += 1
             mod = name_to_mod.get(target_name)
             if mod is not None and "weight" in mod._parameters and mod._parameters["weight"] is not None:
                 mod_param_specs.setdefault(target_name, (mod, []))[1].append(("weight", spec))
+                self.matched_quant_targets += 1
                 continue
 
             parent_name, _, param_name = target_name.rpartition(".")
@@ -322,6 +343,9 @@ class _HookManager:
                 mod_param_specs.setdefault(parent_name, (parent_mod, []))[1].append(
                     (param_name, spec)
                 )
+                self.matched_quant_targets += 1
+            else:
+                self.unmatched_quant_targets.append(target_name)
 
         for _, (mod, param_specs) in mod_param_specs.items():
             if not any(mod._parameters.get(p_name) is not None for p_name, _ in param_specs):
@@ -488,6 +512,7 @@ class OnTheFlyProxyEvaluator:
             target_assignments,
             catalog,
             skipped_targets=skipped_targets,
+            strict_match=True,
         )
         jsds: list[float] = []
         try:
@@ -537,6 +562,17 @@ class OnTheFlyProxyEvaluator:
                 [h0.detach().clone() for h0 in initial_hidden_states]
                 for _ in wave_cands
             ]
+            requested_counts = [
+                sum(
+                    1
+                    for k, spec_id in cand.items()
+                    if k not in skip_set
+                    and spec_id in catalog
+                    and not catalog[spec_id].is_unquantized
+                )
+                for cand in wave_cands
+            ]
+            matched_counts = [0] * len(wave_cands)
 
             for block_idx, (block_prefix, block_module, weight_loader_fn) in enumerate(blocks):
                 was_training = block_module.training
@@ -594,6 +630,7 @@ class OnTheFlyProxyEvaluator:
                                 local_assign[k] = spec_id
 
                         hooks = _HookManager(block_module, local_assign, catalog)
+                        matched_counts[c_idx] += hooks.matched_quant_targets
                         try:
                             for t in range(num_calib):
                                 h_in = wave_states[c_idx][t].to(device=block_device)
@@ -627,6 +664,19 @@ class OnTheFlyProxyEvaluator:
                     block_module.train(was_training)
 
             for c_idx in range(len(wave_cands)):
+                if requested_counts[c_idx] > 0 and matched_counts[c_idx] == 0:
+                    unmatched_sample = ", ".join(
+                        k
+                        for k, spec_id in wave_cands[c_idx].items()
+                        if k not in skip_set
+                        and spec_id in catalog
+                        and not catalog[spec_id].is_unquantized
+                    )[:240]
+                    raise RuntimeError(
+                        f"Block-wise streaming matched 0/{requested_counts[c_idx]} quantized targets "
+                        f"across {len(blocks)} blocks (examples: {unmatched_sample}). "
+                        "Ensure `model_meta` matches the loaded PyTorch runtime module graph."
+                    )
                 batch_jsds: list[float] = []
                 for t in range(num_calib):
                     logits = _extract_tensor(lm_head_fn(wave_states[c_idx][t]), "logits")

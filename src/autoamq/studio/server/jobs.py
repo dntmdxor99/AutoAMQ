@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import threading
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable
@@ -28,6 +30,7 @@ class _JobRecord:
     output_dir: str | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
     subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
 class SearchJobManager:
@@ -149,19 +152,36 @@ class SearchJobManager:
     def launch(
         self,
         job_id: str,
-        worker: Callable[[Callable[[dict[str, Any]], None]], Any],
+        worker: Callable[..., Any],
     ) -> None:
-        """Execute a synchronous worker under `gpu_semaphore` in the thread-pool executor."""
+        """Execute a synchronous worker under `gpu_semaphore` in the thread-pool executor.
+
+        Supports cooperative cancellation via `(emit_cb, cancel_event)` workers (and keeps
+        compatibility with legacy 1-arg `(emit_cb)` workers). The semaphore is NEVER released
+        until the executor thread has actually exited.
+        """
         record = self._jobs[job_id]
         loop = asyncio.get_running_loop()
+        accepts_cancel = len(inspect.signature(worker).parameters) >= 2
 
         def _callback(event: dict[str, Any]) -> None:
             self.emit_event(job_id, loop, event)
 
+        def _invoke_worker() -> Any:
+            if accepts_cancel:
+                return worker(_callback, record.cancel_event)
+            return worker(_callback)
+
         async def _runner() -> None:
             try:
+                if record.cancel_event.is_set() or record.status == "cancelled":
+                    record.status = "cancelled"
+                    record.message = "Cancelled"
+                    return
                 async with self.gpu_semaphore:
-                    if record.status == "cancelled":
+                    if record.cancel_event.is_set() or record.status == "cancelled":
+                        record.status = "cancelled"
+                        record.message = "Cancelled"
                         return
                     record.status = "running"
                     record.message = f"Running {record.mode}..."
@@ -175,9 +195,31 @@ class SearchJobManager:
                             "message": record.message,
                         },
                     )
-                    result = await loop.run_in_executor(None, worker, _callback)
-                    if record.status == "cancelled":
+                    fut = loop.run_in_executor(None, _invoke_worker)
+                    # Hold gpu_semaphore until the worker thread finishes even if cancellation
+                    # arrives externally, preventing overlapping GPU execution / OOM.
+                    try:
+                        result = await asyncio.shield(fut)
+                    except asyncio.CancelledError:
+                        record.cancel_event.set()
+                        while not fut.done():
+                            try:
+                                await asyncio.shield(fut)
+                            except asyncio.CancelledError:
+                                continue
+                            except Exception:  # noqa: BLE001
+                                break
+                        raise
+
+                    if record.cancel_event.is_set() or record.status == "cancelled":
+                        record.status = "cancelled"
+                        record.message = "Cancelled"
+                        self._publish(
+                            job_id,
+                            {"type": "cancelled", "status": "cancelled", "message": "Cancelled"},
+                        )
                         return
+
                     if isinstance(result, QuantPlan):
                         record.plan = result
                     elif isinstance(result, str):
@@ -204,6 +246,14 @@ class SearchJobManager:
                     {"type": "cancelled", "status": "cancelled", "message": "Cancelled"},
                 )
             except Exception as exc:  # noqa: BLE001
+                if record.cancel_event.is_set() or type(exc).__name__ == "SearchCancelledError":
+                    record.status = "cancelled"
+                    record.message = "Cancelled"
+                    self._publish(
+                        job_id,
+                        {"type": "cancelled", "status": "cancelled", "message": "Cancelled"},
+                    )
+                    return
                 record.status = "failed"
                 record.error = str(exc)
                 record.message = f"Failed: {exc}"
@@ -222,24 +272,35 @@ class SearchJobManager:
         self._tasks[job_id] = asyncio.create_task(_runner())
 
     def cancel_job(self, job_id: str) -> SearchJobStatus | None:
-        """Cancel a pending or running job and notify WebSocket subscribers."""
+        """Cooperatively cancel a pending or running job without releasing GPU lock prematurely."""
         record = self._jobs.get(job_id)
         if record is None:
             return None
-        if record.status in ("pending", "running"):
+        prev_status = record.status
+        if prev_status in ("pending", "running"):
+            record.cancel_event.set()
             record.status = "cancelled"
-            record.message = "Cancelled"
-            task = self._tasks.get(job_id)
-            if task is not None and not task.done():
-                task.cancel()
+            if prev_status == "pending":
+                record.message = "Cancelled"
+                task = self._tasks.get(job_id)
+                if task is not None and not task.done():
+                    task.cancel()
+            else:
+                # Do NOT cancel the running task: keep gpu_semaphore held until the
+                # executor thread exits cleanly after observing cancel_event.
+                record.message = "Cancelling (waiting for GPU worker to stop)..."
             self._publish(
                 job_id,
-                {"type": "cancelled", "status": "cancelled", "message": "Cancelled"},
+                {
+                    "type": "cancelled",
+                    "status": "cancelled",
+                    "message": record.message,
+                },
             )
         return self.get_status(job_id)
 
     async def shutdown(self) -> None:
-        """Cancel all running background tasks cleanly on server shutdown."""
+        """Signal cancel_event on all jobs and await running tasks cleanly on shutdown."""
         tasks = list(self._tasks.values())
         for jid in list(self._tasks.keys()):
             self.cancel_job(jid)

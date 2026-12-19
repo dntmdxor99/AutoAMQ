@@ -45,6 +45,10 @@ class SearchConfig(BaseModel):
     calibration_dataset: str | None = None
 
 
+class SearchCancelledError(RuntimeError):
+    """Raised cooperatively when a running AMQ search job is cancelled."""
+
+
 class SearchProgressEvent(BaseModel):
     """Progress event emitted to CLI or Studio WebSocket listeners during AMQ search."""
 
@@ -87,6 +91,7 @@ class AMQSearchEngine:
         | None = None,
         initial_hidden_states: list[torch.Tensor] | None = None,
         lm_head_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> QuantPlan:
         """Run full AutoAMQ pipeline: Constraints -> Fixed-Probe Sensitivity -> Ridge + NSGA-II + Exact Archive."""
         if not catalog:
@@ -109,6 +114,7 @@ class AMQSearchEngine:
             streaming_blocks=streaming_blocks,
             initial_hidden_states=initial_hidden_states,
             lm_head_fn=lm_head_fn,
+            cancel_check=cancel_check,
         )
 
     def reoptimize_unlocked(
@@ -123,6 +129,7 @@ class AMQSearchEngine:
         | None = None,
         initial_hidden_states: list[torch.Tensor] | None = None,
         lm_head_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> QuantPlan:
         """Preserve all constraint rules in `plan.constraints` and re-search unlocked variables."""
         if not plan.quant_catalog:
@@ -145,6 +152,7 @@ class AMQSearchEngine:
             streaming_blocks=streaming_blocks,
             initial_hidden_states=initial_hidden_states,
             lm_head_fn=lm_head_fn,
+            cancel_check=cancel_check,
         )
         if plan.constraints:
             updated.constraints = dict(plan.constraints)
@@ -168,11 +176,17 @@ class AMQSearchEngine:
         | None,
         initial_hidden_states: list[torch.Tensor] | None,
         lm_head_fn: Callable[[torch.Tensor], torch.Tensor] | None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> QuantPlan:
+        def _check_cancelled() -> None:
+            if cancel_check is not None and cancel_check():
+                raise SearchCancelledError("Search cancelled by request.")
+
         if streaming_blocks is not None and (initial_hidden_states is None or lm_head_fn is None):
             raise ValueError(
                 "streaming_blocks requires both initial_hidden_states and lm_head_fn."
             )
+        _check_cancelled()
 
         if progress_cb is not None:
             progress_cb(
@@ -196,6 +210,7 @@ class AMQSearchEngine:
             if auto_ctx is not None
             else self.evaluator.extract_reference(model, calib_inputs, top_k=cfg.top_k_logits)
         )
+        _check_cancelled()
 
         # Fixed-probe sensitivity BEFORE optional pruning.
         sensitivity = initial_sensitivity
@@ -225,8 +240,10 @@ class AMQSearchEngine:
                 ref_cache=ref_cache,
                 streaming_ctx=auto_ctx,
                 skipped_targets=set(base_space.skipped_targets),
+                cancel_check=cancel_check,
             )
 
+        _check_cancelled()
         final_space = ConstraintEngine(
             catalog=catalog,
             min_protected_bits=cfg.min_protected_bits,
@@ -266,6 +283,7 @@ class AMQSearchEngine:
             initial_hidden_states=initial_hidden_states,
             lm_head_fn=lm_head_fn,
             auto_ctx=auto_ctx,
+            cancel_check=cancel_check,
         )
 
     def _run_search_loop(
@@ -291,6 +309,7 @@ class AMQSearchEngine:
         initial_hidden_states: list[torch.Tensor] | None = None,
         lm_head_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         auto_ctx: CapturedStreamingContext | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> QuantPlan:
         active_spec_ids = {sid for specs in allowed_specs.values() for sid in specs} or set(
             catalog.keys()
@@ -542,6 +561,8 @@ class AMQSearchEngine:
         state = nsga2.select_next_generation(pop, init_objs, init_cvs, cfg.population_size)
 
         for gen in range(1, cfg.generations + 1):
+            if cancel_check is not None and cancel_check():
+                raise SearchCancelledError("Search cancelled by request.")
             state = nsga2.step(state, _eval_batch)
 
             unseen: list[tuple[float, dict[str, str]]] = []
@@ -599,6 +620,8 @@ class AMQSearchEngine:
                 )
 
         # Ensure representative frontier points have exact JSD evaluated
+        if cancel_check is not None and cancel_check():
+            raise SearchCancelledError("Search cancelled by request.")
         prelim_frontier = _build_frontier(state)
         if prelim_frontier:
             verify_indices = {0, len(prelim_frontier) // 2, len(prelim_frontier) - 1}

@@ -362,3 +362,160 @@ def test_amq_search_exact_archive_and_reoptimize_on_real_llama() -> None:
         search_config=SearchConfig(population_size=6, generations=1, exact_eval_per_gen=2, top_k_logits=64),
     )
     assert all(pt.assignments["L000_qkv"] == "w8a8_fp8" for pt in reopt.pareto_frontier)
+
+
+def test_hook_manager_zero_match_raises_runtime_error() -> None:
+    cfg = LlamaConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    model = LlamaForCausalLM(cfg).eval()
+    calib = [torch.randint(0, 64, (1, 8), dtype=torch.long)]
+    catalog = get_preset_specs(["w4a16_int_g128", "bf16"])
+    evaluator = OnTheFlyProxyEvaluator(top_k=32)
+    ref = evaluator.extract_reference(model, calib, top_k=32)
+
+    mismatched_assign = {"model.layers.0.mlp.experts.0.gate_proj": "w4a16_int_g128"}
+    with pytest.raises(RuntimeError, match="matched 0/1 quantized targets"):
+        evaluator.evaluate_single(model, calib, ref, mismatched_assign, catalog)
+
+    ctx = evaluator.capture_reference_and_layers(model, calib, top_k=32)
+    assert ctx is not None
+    blocks = [(p, m, None) for p, m in zip(ctx.block_prefixes, ctx.block_modules)]
+    with pytest.raises(RuntimeError, match="matched 0/1 quantized targets"):
+        evaluator.evaluate_candidates_streaming(
+            blocks=blocks,
+            initial_hidden_states=ctx.initial_hidden_states,
+            lm_head_fn=ctx.lm_head_fn,
+            ref_cache=ctx.ref_cache,
+            candidates=[mismatched_assign],
+            catalog=catalog,
+            layer_templates=ctx.layer_templates,
+        )
+
+
+def test_local_saved_qwen2_moe_and_mixtral_search_quantizes_experts(tmp_path) -> None:
+    """Regression P0: local save_pretrained MoE checkpoints must align to TF 5.x fused 3D runtime experts."""
+    from transformers import MixtralConfig, MixtralForCausalLM, Qwen2MoeConfig, Qwen2MoeForCausalLM
+
+    import autoamq
+
+    torch.manual_seed(0)
+    cases = [
+        (
+            "qwen2_moe",
+            Qwen2MoeForCausalLM(
+                Qwen2MoeConfig(
+                    vocab_size=128,
+                    hidden_size=64,
+                    intermediate_size=128,
+                    moe_intermediate_size=64,
+                    shared_expert_intermediate_size=64,
+                    num_hidden_layers=1,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    num_experts=4,
+                    num_experts_per_tok=2,
+                )
+            ),
+        ),
+        (
+            "mixtral",
+            MixtralForCausalLM(
+                MixtralConfig(
+                    vocab_size=128,
+                    hidden_size=64,
+                    intermediate_size=128,
+                    num_hidden_layers=1,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    num_local_experts=4,
+                    num_experts_per_tok=2,
+                )
+            ),
+        ),
+    ]
+
+    for name, mod in cases:
+        model_dir = tmp_path / name
+        mod.eval().save_pretrained(model_dir, safe_serialization=True)
+
+        # Path 1: autoamq.search(local_dir) without plan
+        res_direct = autoamq.search(
+            model_dir,
+            specs=["w4a16_int_g128", "bf16"],
+            num_calib_samples=2,
+            calib_seq_len=8,
+            synthetic_calib=True,
+            generations=1,
+            population_size=4,
+            candidate_wave_size=2,
+        )
+        assert res_direct.sensitivity["L000_moe_w13"] > 0.0, f"{name} L000_moe_w13 was silently skipped"
+        assert res_direct.sensitivity["L000_moe_w2"] > 0.0, f"{name} L000_moe_w2 was silently skipped"
+
+        # Path 2: autoamq.search(local_dir, plan=autoamq.introspect(local_dir)) with safetensors plan
+        intro_plan = autoamq.introspect(model_dir)
+        res_with_plan = autoamq.search(
+            model_dir,
+            plan=intro_plan,
+            specs=["w4a16_int_g128", "bf16"],
+            num_calib_samples=2,
+            calib_seq_len=8,
+            synthetic_calib=True,
+            generations=1,
+            population_size=4,
+            candidate_wave_size=2,
+        )
+        assert res_with_plan.sensitivity["L000_moe_w13"] > 0.0
+        assert res_with_plan.sensitivity["L000_moe_w2"] > 0.0
+        # Runtime model metadata should hold fused 3D FusedExpert targets
+        assert any(t.module_type == "FusedExpert" for t in res_with_plan.model.targets)
+
+
+def test_mamba2_bf16_block_streaming_parity() -> None:
+    """Regression P0: Mamba2ForCausalLM BF16 norm_f float32 output must cast before lm_head."""
+    from transformers import Mamba2Config, Mamba2ForCausalLM
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(11)
+    cfg = Mamba2Config(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=2,
+        state_size=16,
+        num_heads=4,
+        head_dim=32,
+        n_groups=1,
+        expand=2,
+        conv_kernel=4,
+    )
+    model = Mamba2ForCausalLM(cfg).to(device=device, dtype=torch.bfloat16).eval()
+    meta = ModelGraphIntrospector().introspect_from_module(model, repo_id="tiny-mamba2")
+    calib = [torch.randint(0, 128, (1, 16), device=device, dtype=torch.long)]
+    catalog = get_preset_specs(["w4a16_int_g128", "w8a8_fp8", "bf16"])
+
+    evaluator = OnTheFlyProxyEvaluator(top_k=64, candidate_wave_size=2)
+    ctx = evaluator.capture_reference_and_layers(model, calib, top_k=64)
+    assert ctx is not None and len(ctx.block_modules) == 2
+
+    cand = {
+        t.name: ("bf16" if t.role in ("embed", "lm_head") or t.module_type in ("Conv1d", "Param") else "w4a16_int_g128")
+        for t in meta.targets
+    }
+    blocks = [(p, m, None) for p, m in zip(ctx.block_prefixes, ctx.block_modules)]
+    stream_jsd = evaluator.evaluate_candidates_streaming(
+        blocks=blocks,
+        initial_hidden_states=ctx.initial_hidden_states,
+        lm_head_fn=ctx.lm_head_fn,
+        ref_cache=ctx.ref_cache,
+        candidates=[cand],
+        catalog=catalog,
+        layer_templates=ctx.layer_templates,
+    )[0]
+    full_jsd = evaluator.evaluate_single(model, calib, ctx.ref_cache, cand, catalog)
+    assert abs(stream_jsd - full_jsd) < 1e-5

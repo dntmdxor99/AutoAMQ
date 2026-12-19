@@ -5,6 +5,7 @@ from autoamq.graph.introspector import (
     ModelGraphIntrospector,
     discover_safetensors_shards,
     read_safetensors_shapes,
+    remap_constraints_to_runtime_meta,
 )
 from autoamq.graph.structure import ModelStructureInfo, SSMLayerDims, infer_model_structure
 
@@ -18,4 +19,5 @@ __all__ = [
     "extract_layer_idx",
     "infer_model_structure",
     "read_safetensors_shapes",
+    "remap_constraints_to_runtime_meta",
 ]

@@ -14,7 +14,14 @@ from autoamq.graph.detector import (
     detect_arch_family,
     extract_layer_idx,
 )
-from autoamq.ir.plan import ArchFamily, ModelMetadata, ModuleType, QuantTarget, TargetRole
+from autoamq.ir.plan import (
+    ArchFamily,
+    ConstraintRule,
+    ModelMetadata,
+    ModuleType,
+    QuantTarget,
+    TargetRole,
+)
 
 if TYPE_CHECKING:
     import torch.nn as nn
@@ -522,3 +529,56 @@ class ModelGraphIntrospector:
                 return f"L{layer_idx:03d}_moe_w2", False
 
         return None, False
+
+
+def _constraint_signature(rule: ConstraintRule) -> tuple[str, str | None, tuple[str, ...]]:
+    return (
+        rule.mode,
+        rule.spec_id,
+        tuple(sorted(rule.allowed_specs or ())),
+    )
+
+
+def remap_constraints_to_runtime_meta(
+    constraints: dict[str, ConstraintRule],
+    source_meta: ModelMetadata,
+    runtime_meta: ModelMetadata,
+) -> dict[str, ConstraintRule]:
+    """Remap constraints authored against safetensors metadata onto a loaded `nn.Module` graph.
+
+    Handles `transformers` 5.x layout shifts (e.g. unfused 2D disk keys
+    `experts.0.gate_proj` / `block_sparse_moe.experts.0.w1` fused into runtime 3D
+    `mlp.experts.gate_up_proj` / `down_proj`) by promoting unfused source target rules
+    to their shared co-assignment group ID on the runtime graph. Unknown keys not
+    present in either `source_meta` or `runtime_meta` are preserved so strict validation
+    still flags user typos.
+    """
+    runtime_target_names = {t.name for t in runtime_meta.targets}
+    runtime_groups = set(runtime_meta.co_assign_groups.keys())
+    src_target_to_group = {
+        t.name: t.co_assign_group_id for t in source_meta.targets if t.co_assign_group_id
+    }
+    src_target_names = {t.name for t in source_meta.targets}
+
+    remapped: dict[str, ConstraintRule] = {}
+    for key, rule in constraints.items():
+        if key.startswith("re:") or key in runtime_target_names or key in runtime_groups:
+            remapped[key] = rule
+            continue
+        group_id = src_target_to_group.get(key)
+        if group_id and group_id in runtime_groups:
+            existing = remapped.get(group_id)
+            if existing is not None and _constraint_signature(existing) != _constraint_signature(rule):
+                raise ValueError(
+                    f"Conflicting constraints remapped to runtime co-assignment group '{group_id}' "
+                    f"from '{key}': {existing.mode}({existing.spec_id or existing.allowed_specs}) "
+                    f"vs {rule.mode}({rule.spec_id or rule.allowed_specs})."
+                )
+            remapped[group_id] = rule
+            continue
+        if key in src_target_names:
+            # Unfused source-only target with no direct runtime equivalent; skip cleanly.
+            continue
+        # Preserve unknown/typo keys so ConstraintEngine(strict=True) rejects them.
+        remapped[key] = rule
+    return remapped
