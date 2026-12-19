@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "autoamq-core"
+version = "1.0.0"
+description = "Core AutoML mixed-precision search engine, On-the-Fly RTN proxy, introspector, constraints, and VRAM estimator for AutoAMQ"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "torch>=2.4",
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "pydantic>=2.7",
+    "safetensors>=0.4",
+    "transformers>=4.45",
+]
+
+[project.optional-dependencies]
+accelerate = ["accelerate>=0.34"]
+triton = ["triton>=3.0"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+autoamq = "autoamq_core.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/autoamq_core"]
