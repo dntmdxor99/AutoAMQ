@@ -12,7 +12,7 @@
 6. **단일 패키지 + Optional Extras & Python 파사드 정립 (과설계 제거 / 필수 추가)**: 4-패키지 모노레포 분리를 단일 패키지 `autoamq` + 경량 기본 의존성 + extras(`[torch]`, `[vllm]`, `[studio]`, `[calib]`)로 단순화하고, 최상위 Python API 파사드(`import autoamq`)와 Fail-Fast CLI(무음 캘리브레이션 폴백 금지) 계약을 추가.
 7. **탐색 엔진 필수 수정 (Surrogate 교체 · Exact Archive · 고정 프로브 Sensitivity)**: 고차원/상수 컬럼에서 수치 폭발하는 TPS-RBF를 Locked 제외 + 고차원 안정 Surrogate(Ridge/Additive)로 교체하고, NSGA-II Exact Archive와 고정 프로브 Sensitivity를 필수 규격화.
 8. **Introspect · Constraints · VRAM 실전 정합성 보강**: Config-first 구조 추론, `transformers` 5.x non-`nn.Linear` MoE Router 감지, tied-weight `fingerprint` 정규화, Strict 제약 충돌/오타 검증, vLLM chunked prefill 기반 VRAM·Mamba-2 `conv_state`·TP 반영.
-9. **Exporter & Studio 과설계 정리**: Track A 자체 수동 bit-packer 범위를 vLLM 검증 핵심 포맷(`W4A16 sym`, `W8A8_FP8`, `W8A8_INT8`, `BF16/FP16`) + 공식 `compressed-tensors` 위임으로 집중하고, Studio의 Static Zero-GPU TS 이중 구현(700줄 중복)을 v2.1+로 이연해 Python SSOT로 단일화.
+9. **Exporter & Studio 과설계 정리 (안 A / 안 A 확정)**: Track A 자체 수동 bit-packer(`packer.py`, ~670줄)를 제거하고 **`llm-compressor` (`model_free_ptq` / `oneshot(pipeline="sequential")`) 위임**으로 통일하며, 스키마 검증·구성은 공식 `compressed-tensors`를 직접 사용합니다. `NVFP4`/`NVFP4A16`은 업스트림 수식(`tensor_group`, 역수 `weight_global_scale = 2688.0 / amax`)으로 정렬해 카탈로그에 두되 기본 탐색 목록에서는 제외(Blackwell opt-in 전용)하며, vLLM 미지원 `W2A16`/`W3A16`은 제거합니다. Studio의 Static Zero-GPU TS 이중 구현 및 빈 `recipes/` 호스팅도 제거·이연해 Python SSOT Live 모드로 단일화합니다.
 
 ---
 
@@ -41,8 +41,8 @@
 | **지원 모델 패밀리** | 텍스트 LLM 전용: Dense Transformer, MoE, Mamba / Hybrid(SSM + Attention) | VLM (Vision-Language Model, Vision Encoder, 이미지 토큰 KV 캐시) |
 | **탐색 엔진 & 제약** | Config-first Introspect(TF 5.x Router·Tied 정규화), 고정 프로브 Sensitivity, Locked 제외 Ridge/Additive Surrogate + NSGA-II Exact Archive, Strict 제약 검증 | TPS-RBF(고차원 불안정), `weight_bits > 3` Prior Pruning 기본 활성화, `per_expert` MoE 탐색, 탐색용 `mse_grid` |
 | **양자화 Proxy & 실행** | 100% Pure PyTorch **Block-wise Streaming On-the-Fly RTN QDQ** + 고정 Wave 청킹 (`torch.compile` 선택 적용) | HQQ 제거, 커스텀 CUDA / Triton 커널 직접 구현, Resident/Dynamic Offload 자동 전환 (향후 확장) |
-| **후보 포맷 선택** | `W2A16`, `W3A16`, `W4A16`, `W8A16`, `W8A8_INT8`, `W8A8_FP8`, `NVFP4`, `MXFP4`, `BF16/FP16` 중 **사용자가 직접 후보군 설정** (단, Track A 실전 패킹 지원 범위는 별도 명시) | GPU SM 아키텍처별 자동 커널 제한 매트릭스 강제(예: H100에서 탐색 후 B200 배포 시나리오를 막지 않음) |
-| **배포 백엔드 / 포맷** | Track A 핵심 검증 포맷(`W4A16 sym`, `W8A8_FP8`, `W8A8_INT8`, `BF16/FP16`) + 공식 `compressed-tensors` compressor/Pydantic 검증 위임, Track B `recipe.yaml`/`quantization_config.json` | 3-bit 커스텀 패킹, 캘리브레이션 없는 W4A4 NVFP4 패킹, `BaseExporter` 다중 백엔드 동적 레지스트리, Track B 자동 실행 스크립트, `GPTQModel`/`llama.cpp`/`TorchAO` |
+| **후보 포맷 선택** | vLLM 네이티브 지원 포맷(`W4A16`, `W8A16`, `W8A8_INT8`, `W4A8_FP8`, `W8A16_FP8`, `W8A8_FP8`, `FP8_BLOCK`, `MXFP4/MXFP4A16`, `BF16/FP16`) + Blackwell opt-in(`NVFP4/NVFP4A16`) 중 **사용자가 직접 후보군 설정** | vLLM `WNA16` 미지원 `W2A16`/`W3A16`, GPU SM 아키텍처별 자동 커널 제한 매트릭스 강제 |
+| **배포 백엔드 / 포맷** | 공식 `compressed-tensors` 스키마 직접 검증 + Track A **`llm-compressor` (`model_free_ptq` / `oneshot`) 위임**, Track B `recipe.yaml`/`quantization_config.json` (`AWQModifier` + `QuantizationModifier` 체이닝 포함) | 자체 수동 bit-packer(`packer.py`), `BaseExporter` 다중 백엔드 동적 레지스트리, Track B 자동 실행 Python 스크립트, `GPTQModel`/`llama.cpp`/`TorchAO` |
 | **VRAM 계산기** | Packed Weights + Metadata, KV Cache(MHA/GQA/MLA), Mamba-1/2 SSM State, Chunked Prefill 기반 Activation, 단일화된 Runtime 마진 + `tensor_parallel_size` | VLM 비전 버퍼, `B * L` 선형 Activation 추정 |
 | **Studio UI** | Python API 단일 진실원(SSOT) 기반 Live GPU 모드(Optional `autoamq[studio]`, 보안·동시성 가드 포함) | Static Zero-GPU TS 이중 구현(`vramEstimator.ts`/`compressedTensorsExport.ts`/`rbfPredictor.ts`), `recipes/` 파일 호스팅, 다중 사용자 클라우드 DB |
 
@@ -68,8 +68,8 @@ flowchart TD
     IR <--> ST["AutoAMQ Studio UI (Optional Live GPU SSOT)"]
     IR --> EX["CompressedTensorsExporter"]
 
-    EX --> TA["Track A: Streaming RTN Packer (Core vLLM Formats)"]
-    EX --> TB["Track B: llm-compressor Recipe YAML/JSON (Optional)"]
+    EX --> TA["Track A: llm-compressor Delegation (model_free_ptq / oneshot)"]
+    EX --> TB["Track B: llm-compressor Recipe YAML/JSON"]
     TA --> CK["vLLM Checkpoint (compressed-tensors mixed-precision)"]
     TB --> CK
     CK --> VLLM["vLLM Serving Engine"]
@@ -90,11 +90,11 @@ AutoAMQ/
 │   ├── __init__.py                    # 최상위 Python API 파사드 (introspect, estimate_vram, search, export, load_plan, save_plan)
 │   ├── cli.py                         # 단일 `autoamq` CLI 엔트리포인트
 │   ├── ir/                            # QuantSpec, QuantTarget, ConstraintRule, QuantPlan 스키마
-│   ├── introspect/                    # Config-first + Dense / MoE / Mamba 파싱, Role 태깅, Fusion 그룹핑
+│   ├── graph/                         # Config-first + Dense / MoE / Mamba 파싱, Role 태깅, Fusion 그룹핑
 │   ├── vram/                          # 정밀 VRAM 계산기 (Weights + MHA/GQA/MLA + SSM State + Chunked Activation + TP)
 │   ├── constraints/                   # vLLM Co-Assignment, 아키텍처 보호, Strict Lock/Range 검증
 │   ├── proxy/                         # Pure PyTorch On-the-Fly RTN QDQ (W/A), Non-destructive Hook, Catcher, Block Streaming
-│   ├── search/                        # 고정 프로브 JSD Sensitivity, Ridge/Additive Surrogate, NSGA-II + Exact Archive
+│   ├── optimizer/                     # 고정 프로브 JSD Sensitivity, Ridge Surrogate, NSGA-II + Exact Archive
 │   ├── hub/                           # QuantPlan 직렬화, 정규화된 fingerprint 검증
 │   ├── exporters/
 │   │   └── compressed_tensors/        # vLLM 호환성 검증, config.json 생성, Track A/B 실행기
@@ -137,20 +137,22 @@ AutoAMQ/
 > [!NOTE]
 > `clip_method`(`minmax` / `mse_grid`)는 포맷 IR(`QuantSpec`)에서 제거하고 패킹/캘리브레이션 실행 옵션으로 분리합니다. 또한 `weight_dtype`과 `weight_bits`/`act_dtype`/`scale_dtype` 간 비정상 조합(예: `weight_dtype="fp", weight_bits=2`, `weight_dtype="bf16"`인데 `act_dtype="int"`, `scale_dtype=None`인 양자화 스펙)은 Pydantic 검증에서 즉시 거부합니다.
 
-#### 대표 프리셋 카탈로그
-> 아래 프리셋 중 **v2 Track A 실전 패킹 기본 지원 포맷**은 vLLM 커널·스키마가 검증된 **`w4a16_int_g128` / `w4a16_int_g64` (symmetric), `w8a16_int_ch` (symmetric), `w8a8_int8`, `w8a8_fp8`, `bf16` (`fp16`)** 입니다. `w2a16`/`w3a16` 및 캘리브레이션(`input_global_scale`)이 필요한 `nvfp4`/`mxfp4`는 탐색 후보·분석용으로 유지하되 v2 Track A 기본 패킹 범위에서는 분리합니다.
+#### 대표 프리셋 카탈로그 (vLLM 네이티브 지원 전용)
+> vLLM `WNA16_SUPPORTED_BITS = [4, 8]` 정책에 맞춰 미지원 `W2A16`/`W3A16`은 카탈로그에서 제거했습니다. 기본 탐색 프리셋은 `w4a16_int_g128`, `w8a8_fp8`, `bf16`이며, `nvfp4`/`nvfp4a16`은 업스트림 수식(`tensor_group`, 역수 `weight_global_scale = 2688.0 / amax`)으로 정렬해 **Blackwell opt-in 전용**으로 카탈로그에 유지합니다.
 
-| `id` | Weight | Activation | Group Size | Scale | vLLM `compressed-tensors` 매핑 |
+| `id` | Weight | Activation | Group / Block | Scale | vLLM `compressed-tensors` 매핑 |
 |---|---|---|---|---|---|
-| `w2a16_int_g64` *(탐색/연구)* | INT2 asym/sym | A16 (`none`) | `64` | `fp16` | `pack-quantized` (`num_bits=2`) |
-| `w3a16_int_g128` *(탐색/연구)* | INT3 asym/sym | A16 (`none`) | `128` | `fp16` | `pack-quantized` (`num_bits=3`) |
-| `w4a16_int_g128` *(Track A 핵심)* | INT4 sym | A16 (`none`) | `128` | `fp16`/`bf16` | `pack-quantized` (`num_bits=4`) |
-| `w8a16_int_ch` *(Track A 핵심)* | INT8 sym | A16 (`none`) | `None` | `fp16`/`bf16` | `pack-quantized` (`num_bits=8`) |
-| `w8a8_int8` *(Track A 핵심)* | INT8 sym | INT8 dynamic per-token | `None` | `fp32` | `int-quantized` |
-| `w8a8_fp8` *(Track A 핵심)* | FP8 E4M3 | FP8 E4M3 dynamic per-token | `None` | `fp32` | `float-quantized` |
-| `nvfp4` *(탐색/후속)* | FP4 E2M1 | FP4 E2M1 dynamic per-group | `16` | `fp8_e4m3` + global `fp32` | `nvfp4-pack-quantized` |
-| `mxfp4` *(탐색/후속)* | FP4 E2M1 | FP4 E2M1 dynamic per-group | `32` | `e8m0` (power-of-2) | `mxfp4-pack-quantized` |
-| `bf16` *(Track A 핵심)* | BF16 (원본 유지) | A16 (`none`) | `None` | `None` | `ignore` (Unquantized) |
+| `w4a16_int_g32` / `g64` / `g128` | INT4 sym | A16 (`none`) | `32` / `64` / `128` | `fp16` | `pack-quantized` (`num_bits=4`) |
+| `w4a16_asym_g128` | INT4 asym | A16 (`none`) | `128` | `fp16` | `pack-quantized` (`num_bits=4`, asym) |
+| `w8a16_int_ch` | INT8 sym | A16 (`none`) | `None` (channel) | `fp16` | `pack-quantized` (`num_bits=8`) |
+| `w8a8_int8` | INT8 sym | INT8 dynamic per-token | `None` (channel) | `fp32` | `int-quantized` |
+| `w4a8_fp8` | INT4 sym | FP8 E4M3 dynamic per-token | `128` | `fp16` | `pack-quantized` (W4A8 FP8) |
+| `w8a16_fp8` | FP8 E4M3 | A16 (`none`) | `None` (channel) | `fp32` | `float-quantized` |
+| `w8a8_fp8` | FP8 E4M3 | FP8 E4M3 dynamic per-token | `None` (channel) | `fp32` | `float-quantized` |
+| `fp8_block` | FP8 E4M3 | FP8 E4M3 dynamic group-128 | `[128, 128]` block | `fp32` | `float-quantized` (`strategy="block"`) |
+| `mxfp4` / `mxfp4a16` | FP4 E2M1 | FP4 E2M1 dynamic per-group / A16 | `32` | `e8m0` (`uint8`) | `mxfp4-pack-quantized` |
+| `nvfp4` / `nvfp4a16` *(Blackwell opt-in)* | FP4 E2M1 | FP4 E2M1 `dynamic="local"` / A16 | `16` (`tensor_group`) | `fp8_e4m3` + global `fp32` (`2688/amax`) | `nvfp4-pack-quantized` |
+| `bf16` / `fp16` | BF16 / FP16 (원본 유지) | A16 (`none`) | `None` | `None` | `ignore` (Unquantized, top-level `"dense"`) |
 
 ### 3.2 `QuantTarget`, `CoAssignmentGroup`, `ConstraintRule`
 
@@ -383,13 +385,13 @@ sequenceDiagram
 #### (4) On-the-Fly RTN QDQ 연산 및 vLLM 수치 정합성 규격 (필수 검증 대상)
 실제 vLLM `compressed-tensors` 서빙 결과와의 괴리를 막기 위해, 각 포맷의 **가중치 격자뿐만 아니라 스케일 자체의 양자화 규칙**까지 QDQ에 정확히 모델링합니다.
 
-| 포맷군 | Weight QDQ 규칙 | Scale 양자화 규칙 (핵심) | Activation QDQ 규칙 |
+| 포맷군 | Weight QDQ 규칙 (`compressed-tensors` 정렬) | Scale 양자화 규칙 (핵심) | Activation QDQ 규칙 |
 |---|---|---|---|
-| **INT (`W2/3/4/8A16`)** | Sym/Asym, `group_size` 또는 `per-channel`, `round` + `clamp` | `fp16` 또는 `bf16` 캐스팅 (`compressed-tensors`와 동일) | 없음 (`none`) |
-| **INT8 (`W8A8_INT8`)** | INT8 Sym `per-channel` | `fp16`/`fp32` | Dynamic `per-token` INT8 Sym |
-| **FP8 (`W8A8_FP8`)** | `torch.float8_e4m3fn` 캐스팅 (`clamp(-448, 448)`) | `fp32` (channel scale) | Dynamic `per-token` `float8_e4m3fn` |
-| **NVFP4 (`nvfp4`)** | FP4 E2M1 격자(`{0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6}`), `group_size=16` | **2단계 스케일**: 전역 `fp32` scale + group-16 **`fp8_e4m3fn` scale 양자화 반영** | Dynamic `per-group(16)` FP4 E2M1 + `fp8_e4m3` scale |
-| **MXFP4 (`mxfp4`)** | FP4 E2M1 격자, `group_size=32` | group-32 **`E8M0` (2의 거듭제곱 지수 스케일) 라운딩 반영** | Dynamic `per-group(32)` FP4 E2M1 + `E8M0` scale |
+| **INT (`W4/8A16`, `W4A8`)** | Sym: `abs_max / ((qmax - qmin) / 2)` (`7.5`/`127.5`), Asym: 0-앵커링 + `round` (IEEE half-to-even) + `clamp` | `fp16` 또는 `bf16` 캐스팅 (`compressed-tensors`와 동일) | 없음 (`none`) 또는 `W4A8` FP8 dynamic per-token |
+| **INT8 (`W8A8_INT8`)** | INT8 Sym `per-channel` (`abs_max / 127.5`) | `fp32` | Dynamic `per-token` INT8 Sym |
+| **FP8 (`W8A8_FP8`, `W8A16_FP8`, `FP8_BLOCK`)** | `torch.float8_e4m3fn` 캐스팅 (`clamp(-448, 448)`), `FP8_BLOCK`은 2D `[128, 128]` 블록 | `fp32` (channel 또는 block scale) | Dynamic `per-token` 또는 `per-group(128)` `float8_e4m3fn` |
+| **NVFP4 (`nvfp4`, `nvfp4a16`)** *(Blackwell opt-in)* | FP4 E2M1 격자(`{0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6}`), `group_size=16`, `strategy="tensor_group"` | **2단계 역수 스케일**: `global_scale = 2688.0 / amax` (`fp32`) + group-16 **`fp8_e4m3fn`** 로컬 스케일(`round_to_fp8(global_scale * group_amax / 6.0)`) | `nvfp4`: `dynamic="local"` per-group(16) FP4 E2M1 (`nvfp4a16`: A16) |
+| **MXFP4 (`mxfp4`, `mxfp4a16`)** | FP4 E2M1 격자, `group_size=32` | `round_to_power_2` 기반 **`E8M0` `uint8` (`127 + floor(log2(p2)) - 2`)** 라운딩 반영 | `mxfp4`: Dynamic `per-group(32)` FP4 E2M1 + `E8M0` (`mxfp4a16`: A16) |
 
 > [!IMPORTANT]
 > **수치 정합성 필수 검증 (Parity Gate)**: M2/M3 단계에서 모든 지원 `QuantSpec`(`W4A16`, `W8A16`, `W8A8_FP8`, `NVFP4`, `MXFP4`)에 대해 ① **AutoAMQ On-the-Fly QDQ 출력 vs `compressed-tensors` 실제 패킹·역양자화 출력 간의 텐서 오차 검증**, ② **Block-wise Streaming 출력 vs Full-Model QDQ 출력 간의 수치 동일성(`atol`/`rtol`) 검증**을 자동화 단위 테스트로 통과해야 합니다.
@@ -491,13 +493,12 @@ vLLM이 `--quantization` 별도 플래그 없이 `config.json`만으로 자동 �
 }
 ```
 
-#### (3) 체크포인트 생성 2-Track 지원
-- **Track A — Streaming On-the-Fly RTN Packer (기본)**:
-  - 원본 `safetensors`를 레이어/블록 단위로 스트리밍 로드 → `QuantPlan`에 매핑된 `QuantSpec`으로 On-the-Fly RTN 양자화 → **`compressed-tensors` 공식 compressor 위임 또는 검증된 핵심 포맷(`W4A16 sym`, `W8A8_FP8`, `W8A8_INT8`, `BF16/FP16`)**으로 패킹 후 샤드 저장.
-  - **필수 안전 규약**: `save_file()` 직전 모든 텐서 `.contiguous()` 강제, `weight_shape` `torch.int64` 고정, 보조 파일 복사 시 화이트리스트 대신 **블랙리스트(원본 `.safetensors`/`.bin`/`index.json`/`config.json` 제외 전부 복사)**를 적용해 `chat_template.jinja` 및 `trust_remote_code` `*.py` 파일 누락을 방지합니다.
-  - **포맷 범위 제한(과설계 제거)**: 3-bit 커스텀 패킹(vLLM 미지원) 및 캘리브레이션 없는 W4A4 NVFP4 패킹은 v2 Track A 기본 범위에서 제외·보류합니다. (향후 NVFP4 정식 지원 시 `weight_global_scale = (448*6)/amax` 역수 규약, `strategy="tensor_group"`, `dynamic="local"`, `input_global_scale` 필수)
-- **Track B — `llm-compressor` Recipe Export (선택 옵션)**:
-  - v2에서는 `recipe.yaml` + `quantization_config.json` 출력에 집중합니다. 자동 실행 Python 스크립트 생성은 혼합 정밀도 다중 modifier 분리 및 실제 `llmcompressor` 실행 테스트 완료 후(v2.1+) 제공합니다.
+#### (3) 체크포인트 생성 2-Track 지원 (`llm-compressor` 위임 통일)
+- **Track A — `llm-compressor` Delegation (기본)**:
+  - 자체 수동 비트패커(`packer.py`, ~670줄)를 제거하여 패킹 불일치 위험을 원천 차단합니다.
+  - vLLM 호환성 검증(`validate`)과 `output_dir` 안전성 검사(원본 경로 동일 여부, `overwrite` 보호) 통과 후, 데이터 없는 RTN/동적 포맷은 `llmcompressor.model_free_ptq`(또는 `oneshot` RTN)로, 캘리브레이션이 필요한 포맷/알고리즘은 `llmcompressor.oneshot(..., pipeline="sequential", moe_calibrate_all_experts=True)`에 위임합니다.
+- **Track B — `llm-compressor` Recipe Export**:
+  - `recipe.yaml` + `quantization_config.json` 출력에 집중합니다. `algorithm="awq"` 시 `AWQModifier` 단독이 아닌 **`[AWQModifier, QuantizationModifier]` 체이닝**을 생성하고, MoE/Hybrid 대형 모델용 `pipeline="sequential"`, `moe_calibrate_all_experts=True` 메타 구성을 반영합니다. 자동 실행 Python 스크립트 생성은 v2.1+로 이연합니다.
 
 ---
 
@@ -568,7 +569,7 @@ v1/초기 설계에서 제안했던 **Static Zero-GPU Mode (TypeScript 700줄 �
 |---|---|---|
 | **M1: Core Foundation & IR** | 단일 패키지 `autoamq` + optional extras, 최상위 Python API 파사드, Fail-Fast CLI, `QuantSpec`/`QuantPlan` IR(중복 제거·엄격 검증), Config-first `ModelIntrospector` (TF 5.x Router·Tied 정규화), Strict `ConstraintEngine`, `VRAM Estimator` (Mamba-2·Chunked Prefill·TP) | ① 가중치 다운로드 없이 Llama(Dense), Qwen-MoE/Mixtral(MoE), Mamba-1/2·Hybrid의 타겟/Fused Group/일관된 `fingerprint`/정밀 VRAM 산출 ② 실제 소형 `LlamaForCausalLM` + MoE 단위 테스트 통과 |
 | **M2: Block-wise On-the-Fly RTN & Search** | Pure PyTorch On-the-Fly RTN QDQ(수치/메모리 가드 포함), Non-destructive `Linear`+`3D Param` Hook(`with_kwargs=True`), Per-Layer Catcher, 고정 Wave Block Streaming Evaluator, Top-K JSD, 고정 프로브 Sensitivity, Ridge/Additive Surrogate, NSGA-II + Exact Archive | ① 소형 Dense/MoE/Mamba 모델에서 **Block Streaming 출력 == Full-Model QDQ 출력 수치 동일성 테스트 통과** ② 실제 소형 `LlamaForCausalLM` E2E 탐색(CLI + Python API)에서 우수 해 도태 없이 `QuantPlan.amq.json` 출력 |
-| **M3: vLLM `compressed-tensors` Exporter** | `CompressedTensorsExporter` (호환성 검증, `config.json` 생성, 핵심 포맷 Track A Streaming RTN Packer, Track B `recipe.yaml`/`quantization_config.json`) | ① **실제 `compressed_tensors.QuantizationConfig.model_validate()` 역직렬화 및 On-the-Fly QDQ ↔ 패킹·역양자화 수치 정합성 테스트 통과** ② 생성된 혼합 정밀도 체크포인트(`W4A16 sym` + `W8A8_FP8` + `BF16`)가 실제 `vLLM`에서 에러 없이 로드되어 추론 성공 |
+| **M3: vLLM `compressed-tensors` Exporter** | `CompressedTensorsExporter` (공식 `compressed-tensors` 스키마 검증·`config.json` 생성, Track A `llm-compressor` 위임, Track B `recipe.yaml`/`quantization_config.json`) | ① **실제 `compressed_tensors.QuantizationConfig.model_validate()` 역직렬화 및 On-the-Fly QDQ ↔ `compressed_tensors.fake_quantize` 오라클 수치 정합성 테스트 통과** ② 생성된 혼합 정밀도 레시피·체크포인트가 `llm-compressor` / `vLLM` 규약과 100% 일치 |
 | **M4: AutoAMQ Studio UI *(Optional)*** | Python SSOT 기반 React + TS 앱 + FastAPI WebSocket 서버(`Semaphore(1)`·취소·`lifespan`·경로 보안·wheel `dist` 번들) | `pip install 'autoamq[studio]'` 후 `autoamq studio` 실행 시 UI 정상 서빙 + Live 탐색 스트리밍·재최적화·Export E2E 동작 확인 |
 | **Future Extensions (v2.1+)** | Static Zero-GPU 웹 뷰어/TS 예측기, NVFP4/MXFP4/3-bit 정식 패킹, Track B 자동 실행 스크립트, `BaseExporter` 플러그인(`GPTQModel`/`llama.cpp`), `transformers`/`accelerate` 동적 오프로드, 커스텀 Triton/CUDA 커널 훅 | 코어 엔진 아키텍처 변경 없이 optional extra 및 플러그인으로 확장 |
 
@@ -586,7 +587,7 @@ v1/초기 설계에서 제안했던 **Static Zero-GPU Mode (TypeScript 700줄 �
 | | `QuantPlan` 내 `co_assign_groups` 중복 저장, `per_expert` MoE, `weight_bits > 3` Prior Pruning 기본값, `B*L` 선형 Activation 공식 | **[과설계 / 제거·이연]** | 256-expert JSON을 11~20 MB로 키우고, `W4/FP8` 카탈로그에서 무음 no-op이거나 장컨텍스트 VRAM을 4~16 GiB씩 과대추정함. |
 | **Proxy / Search** | 고정 프로브 Sensitivity + Locked 제외 Ridge/Additive Surrogate + NSGA-II Exact Archive + 비대칭 0-앵커/FP4 메모리 가드 | **[필수]** | TPS-RBF 폭발(`cond=5e20`, 고차원 음의 상관)로 인한 우수 해 탈락과 FP4 8배 메모리 폭증을 막아 탐색 자체를 정상화. |
 | | 탐색용 `mse_grid` (`QuantSpec.clip_method`), `MLPSurrogatePredictor`, 코어 `runtime.py` 내 `_SyntheticPlanModel` | **[과설계 / 분리·이연]** | `mse_grid`는 10~16배 느려 패킹 옵션이 적합하며, 데모용 더미 모델은 테스트/스튜디오 영역으로 격리해야 함. |
-| **Exporter (`compressed-tensors`)** | `validator` + `config_builder` + Track A 스트리밍 safetensors I/O (`.contiguous()`, `int64 shape`, 블랙리스트 복사) + 공식 `compressed-tensors` 위임 | **[필수]** | vLLM 서빙 직결의 핵심. 실제 `compressed-tensors` Pydantic 검증을 통과해야 함. |
-| | 3-bit 커스텀 패킹·캘리브레이션 없는 NVFP4 패킹·`BaseExporter` 동적 레지스트리·Track B Python 자동 스크립트 | **[과설계 / 이연]** | 수동 bit-packer 재구현이 NVFP4 역수 붕괴·non-contiguous 크래시 등 P0 비호환의 주원인. 핵심 검증 포맷부터 완벽히 지원 후 확장. |
+| **Exporter (`compressed-tensors`)** | `validator` + `config_builder` (공식 `compressed-tensors` 직접 검증) + Track A `llm-compressor` (`model_free_ptq`/`oneshot`) 위임 + Track B `recipe.yaml` (`AWQModifier` 체이닝 포함) | **[필수]** | vLLM 서빙 직결의 핵심. 자체 비트패킹을 제거하고 공식 업스트림에 위임해 패킹 불일치 위험을 0%로 낮춤. |
+| | 자체 수동 비트패커(`packer.py`, ~670줄)·`W2/W3` 미지원 포맷·`BaseExporter` 동적 레지스트리·Track B Python 자동 스크립트·`triton_rtn.py`/`SingleScratchBuffer` | **[과설계 / 제거·이연]** | 수동 bit-packer와 공유 스크래치 버퍼·커스텀 Triton 커널이 NVFP4 역수 붕괴, Mamba 버퍼 오염, 반올림 불일치 등 P0 결함의 주원인. |
 | **Studio UI** | Python SSOT 기반 Live GPU Studio (`autoamq[studio]`, 동시성·보안 가드 포함) | **[선택 / 후순위]** | Core+Exporter 파이프라인 안정화 이후 Optional로 제공. |
 | | Static Zero-GPU TS 이중 엔진(700줄 중복: `vramEstimator.ts`, `compressedTensorsExport.ts`, `rbfPredictor.ts`) | **[과설계 / 이연]** | Python과 이미 스펙 드리프트가 발생했고 wheel 패키징·테스트 복잡도를 급증시킴. |
